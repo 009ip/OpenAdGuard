@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "SAB",
+  "version": "1.9",
+  "minimum_chrome_version": "119",
+  "description": "Hold right-click to solve. Blocks focus and fullscreen monitoring.",
+  "host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "SAB — hold right-click to solve"
+  },
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.cazboxedu.id/*",
+        "*://*.lmspro.id/*",
+        "*://*.webbrowsertools.com/*"
+      ],
+      "js": ["bypass.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": [
+        "*://*.cazboxedu.id/*",
+        "*://*.lmspro.id/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}
