@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "SAB",
-  "version": "1.9",
+  "version": "2.1",
   "minimum_chrome_version": "119",
-  "description": "Hold right-click to solve. Blocks focus and fullscreen monitoring.",
+  "description": "Hold right-click to solve. Local answer bank first, AI fallback. Blocks focus and fullscreen monitoring.",
   "host_permissions": [
     "https://*/*"
   ],
@@ -11,7 +11,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "SAB — hold right-click to solve"
+    "default_title": "Block your annoying ads!"
   },
   "permissions": ["storage"],
   "content_scripts": [
@@ -33,7 +33,7 @@
         "*://*.cazboxedu.id/*",
         "*://*.lmspro.id/*"
       ],
-      "js": ["content.js"],
+      "js": ["cheatsheet.js", "content.js"],
       "run_at": "document_idle",
       "all_frames": true
     }

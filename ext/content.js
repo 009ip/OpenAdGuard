@@ -15,11 +15,16 @@ const HARDCODED_KEY = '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'
 
 const HOLD_MS = 5000;          // right-click hold duration
 const BLOCK_MENU = true;       // swallow the context menu so it never covers the page
-const DOT_MODE = 'total';      // 'total' = one dot per option in the question · 'index' = A->1, B->2, C->3
-const CLICK_OPTIONS = true;    // false = only dot the answer, never click the radio
+
+// Dot count encodes the source. 1 = cheatsheet, 2 = the AI touched it.
+// Both are plain periods so it reads as nothing from a distance.
+const DOTS_BANK = 1;
+const DOTS_AI = 2;
+const VERIFY_TIMEOUT = 8000;   // verify never blocks delivery past this
 
 const HOTKEY_ANSWER = 'Shift+S'; // silent backup
 const HOTKEY_DEBUG = 'Alt+Shift+S';
+const HOTKEY_BANK = 'Alt+Shift+C';
 
 let resolvedAnswer = null;
 let resolvedVision = null;
@@ -27,6 +32,10 @@ let API_KEY = "";
 let busy = false;
 let keyTrace = true;
 let lastKey = null;
+
+let CHEAT_ON = true;
+let CHEAT_ONLY = false;
+let CHEAT_TOAST = true;
 
 const IS_TOP = (() => { try { return window.top === window; } catch (_) { return true; } })();
 
@@ -77,25 +86,30 @@ function recorder(label) {
 
 function loadPrefs() {
     return new Promise(resolve => {
-        chrome.storage.local.get(['keyTrace'], s => {
+        chrome.storage.local.get(['keyTrace', 'cheatOn', 'cheatOnly', 'cheatToast'], s => {
             if (typeof s.keyTrace === 'boolean') keyTrace = s.keyTrace;
+            if (typeof s.cheatOn === 'boolean') CHEAT_ON = s.cheatOn;
+            if (typeof s.cheatOnly === 'boolean') CHEAT_ONLY = s.cheatOnly;
+            if (typeof s.cheatToast === 'boolean') CHEAT_TOAST = s.cheatToast;
             resolve();
         });
     });
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.keyTrace) return;
-    keyTrace = !!changes.keyTrace.newValue;
-    log('key trace', keyTrace ? 'on' : 'off');
+    if (area !== 'local') return;
+    if (changes.keyTrace) { keyTrace = !!changes.keyTrace.newValue; log('key trace', keyTrace ? 'on' : 'off'); }
+    if (changes.cheatOn) CHEAT_ON = !!changes.cheatOn.newValue;
+    if (changes.cheatOnly) CHEAT_ONLY = !!changes.cheatOnly.newValue;
+    if (changes.cheatToast) CHEAT_TOAST = !!changes.cheatToast.newValue;
 });
 
-// Code-based so layout and shifted punctuation never matter. Numpad keys are
-// aliased in case the user reaches for the numeric pad.
+// Code-based so layout and shifted punctuation never matter.
 function matchBinding(e) {
-    if (e.code !== 'KeyS') return null;
     if (e.ctrlKey || e.metaKey) return null;
     if (!e.shiftKey) return null;
+    if (e.code === 'KeyC' && e.altKey) return 'bank';
+    if (e.code !== 'KeyS') return null;
     return e.altKey ? 'debug' : 'answer';
 }
 
@@ -312,15 +326,7 @@ function clearDots() {
     document.querySelectorAll('.sab-dots').forEach(n => n.remove());
 }
 
-function dotCount(opt, options) {
-    if (DOT_MODE === 'index') {
-        const i = 'ABCDE'.indexOf(opt.letter);
-        return i >= 0 ? i + 1 : 1;
-    }
-    return Math.max(1, options.length);
-}
-
-function markOption(opt, options) {
+function markOption(opt, dots) {
     const host = opt.textEl || opt.label;
     if (!host) return;
     let span = host.querySelector('.sab-dots');
@@ -330,21 +336,14 @@ function markOption(opt, options) {
         span.style.cssText = 'color:inherit;font-weight:700;white-space:pre;letter-spacing:0';
         host.appendChild(span);
     }
-    span.textContent = ' ' + '.'.repeat(dotCount(opt, options));
+    span.textContent = ' ' + '.'.repeat(dots);
 }
 
-// Never re-click an already-checked box, otherwise a second run unchecks it.
-function commitOptions(list, options) {
+// Never click. The dot is the only thing that lands on the page.
+function dotOptions(list, dots) {
     for (const opt of list) {
-        if (!CLICK_OPTIONS || opt.input?.checked) { markOption(opt, options); continue; }
-        try {
-            if (opt.input) opt.input.click();
-            else opt.label?.click();
-        } catch (err) {
-            try { opt.label?.click(); } catch (_) {}
-        }
-        markOption(opt, options);
-        log('marked option', `${opt.letter}.`, opt.text.slice(0, 80));
+        markOption(opt, dots);
+        log('dotted', `${opt.letter}.`, dots === DOTS_AI ? '(ai)' : '(bank)', opt.text.slice(0, 70));
     }
 }
 
@@ -357,12 +356,12 @@ function deliverMCQ(answerRaw, options, multi = false) {
 
     if (letters.length) {
         const picked = options.filter(o => letters.includes(o.letter));
-        if (picked.length) { commitOptions(picked, options); return true; }
+        if (picked.length) { dotOptions(picked, DOTS_AI); return true; }
     }
 
     const hits = options.filter(o => !isPlaceholder(o.text) && o.text.length > 3 &&
         clean.toLowerCase().includes(o.text.toLowerCase()));
-    if (hits.length) { commitOptions(multi ? hits : hits.slice(0, 1), options); return true; }
+    if (hits.length) { dotOptions(multi ? hits : hits.slice(0, 1), DOTS_AI); return true; }
 
     warn('no option matched; raw answer:', clean);
     if (navigator.clipboard) navigator.clipboard.writeText(clean).catch(() => {});
@@ -426,6 +425,122 @@ function deliverEssay(answerRaw) {
     return filled;
 }
 
+/* ============================ CHEATSHEET ============================ */
+
+function textScore(a, b) {
+    const A = new Set(SABCheat.tokens(a));
+    const B = new Set(SABCheat.tokens(b));
+    if (!A.size || !B.size) return 0;
+    let hit = 0;
+    for (const t of A) if (B.has(t)) hit++;
+    return hit / Math.max(A.size, B.size);
+}
+
+function optionFingerprint(options) {
+    return SABCheat.fp(options.map(o => o.text));
+}
+
+// The bank's option order may differ from the page's. Prefer the letter, but
+// only trust it when its text still lines up; otherwise re-map by text.
+function mapBankAnswer(hit, options) {
+    const picked = [];
+    const texts = hit.texts || [];
+
+    for (const letter of hit.letters || []) {
+        const byLetter = options.find(o => o.letter === letter);
+        if (byLetter && (!texts.length || texts.some(t => textScore(t, byLetter.text) >= 0.5))) {
+            if (!picked.includes(byLetter)) picked.push(byLetter);
+            continue;
+        }
+        let best = null;
+        for (const o of options) {
+            const s = Math.max(0, ...texts.map(t => textScore(t, o.text)));
+            if (s >= 0.6 && (!best || s > best.s)) best = { o, s };
+        }
+        if (best && !picked.includes(best.o)) picked.push(best.o);
+    }
+    return picked;
+}
+
+function cheatToast(hit, dots) {
+    if (!CHEAT_TOAST) return;
+    const el = document.createElement('div');
+    el.className = 'sab-toast';
+    el.style.cssText = [
+        'position:fixed', 'right:14px', 'bottom:14px', 'z-index:2147483647',
+        'pointer-events:none', 'font:600 11px/1.5 system-ui,sans-serif',
+        'color:#fff', 'background:rgba(20,24,32,.72)', 'padding:4px 8px',
+        'border-radius:5px', 'letter-spacing:.2px', 'opacity:0',
+        'transition:opacity .15s ease', 'max-width:240px'
+    ].join(';');
+    const pct = Math.round((hit.score || 0) * 100);
+    el.textContent = `${'.'.repeat(dots)} ${dots === DOTS_AI ? 'ai' : 'bank'}` +
+        (dots === DOTS_BANK && hit.bank ? ` ${pct}% · ${hit.bank}` : '');
+    document.body.appendChild(el);
+    requestAnimationFrame(() => { el.style.opacity = '1'; });
+    setTimeout(() => {
+        el.style.opacity = '0';
+        setTimeout(() => el.remove(), 200);
+    }, 1400);
+}
+
+async function verifyHit(questionText, options, chosen) {
+    try {
+        const r = await Promise.race([
+            relay({
+                type: 'aiVerify',
+                text: questionText,
+                options: options.map(o => ({ letter: o.letter, text: o.text })),
+                chosen: chosen.map(o => ({ letter: o.letter, text: o.text }))
+            }),
+            new Promise(res => setTimeout(() => res({ ok: false, verdict: 'unknown' }), VERIFY_TIMEOUT))
+        ]);
+        return r?.verdict || 'unknown';
+    } catch (_) {
+        return 'unknown';
+    }
+}
+
+async function cheatLookup(questionText, options, isEssay) {
+    if (!CHEAT_ON || !questionText) return false;
+
+    let r;
+    try {
+        r = await relay({ type: 'cheatSearch', text: questionText, fp: optionFingerprint(options) });
+    } catch (err) {
+        warn('bank lookup failed:', err.message);
+        return false;
+    }
+
+    const hit = r?.hit;
+    if (!hit) {
+        if (CHEAT_ONLY) warn('bank miss ·', (questionText || '').slice(0, 80));
+        return false;
+    }
+
+    if (isEssay || hit.type === 'esai' || hit.type === 'isian') {
+        const text = (hit.texts || []).join('\n\n');
+        if (!text) return false;
+        deliverEssay(text);
+        cheatToast(hit, DOTS_BANK);
+        return true;
+    }
+
+    const picked = mapBankAnswer(hit, options);
+    if (!picked.length) {
+        warn('bank hit but no option matched:', hit.letters, hit.texts);
+        return false;
+    }
+
+    dotOptions(picked, DOTS_BANK);
+    cheatToast(hit, DOTS_BANK);
+
+    const verdict = await verifyHit(questionText, options, picked);
+    log('verify:', verdict);
+    if (verdict === 'no') dotOptions(picked, DOTS_AI);
+    return true;
+}
+
 /* ============================ SELF TEST ============================ */
 
 function probeShield() {
@@ -478,7 +593,7 @@ async function runDiagnostics(trigger = 'manual') {
     try {
         group(`diagnostics · ${trigger} · ${new Date().toLocaleTimeString()}`);
 
-        log('build', 'v1.9');
+        log('build', 'v2.1');
         log('frame', IS_TOP ? 'top' : 'iframe', '|', location.href);
         log('shield attribute', document.documentElement.getAttribute('data-sab-shield') || '(missing)');
 
@@ -500,6 +615,11 @@ async function runDiagnostics(trigger = 'manual') {
             shield
                 ? `v${shield.version} hidden=${shield.hidden} state=${shield.visibilityState} hasFocus=${shield.hasFocus} blocked=${shield.blocked}`
                 : 'no probe reply — check world:MAIN, matches, all_frames');
+
+        const bank = await relay({ type: 'cheatStats' });
+        rec.mark('Bank file', !!bank?.ok && bank.size > 0,
+            bank?.size ? `${bank.size} questions loaded` : 'bank/bank.json missing, empty or unreadable');
+        rec.mark('Bank lookup', CHEAT_ON, CHEAT_ON ? 'on' : 'off — Alt+Shift+C');
 
         const key = await getApiKey();
         rec.mark('API key stored', !!key, key ? `${key.length} chars, ${key.slice(0, 4)}…` : 'paste HARDCODED_KEY');
@@ -612,12 +732,6 @@ async function solve() {
         rec.mark('Answer targets', true, isEssay ? 'essay editor' : `${options.length} usable options`);
         if (!isEssay) table(options.map(o => ({ letter: o.letter, text: o.text.slice(0, 70), type: o.type })));
 
-        const key = await getApiKey();
-        if (!key) {
-            rec.mark('API key stored', false, 'paste HARDCODED_KEY');
-            return;
-        }
-
         let questionText = soalContainer.innerText?.trim() || '';
         rec.mark('Question text', !!questionText, `${questionText.length} chars`);
         log('question preview:', JSON.stringify(questionText.slice(0, 300)));
@@ -647,21 +761,32 @@ async function solve() {
             log('no image in question');
         }
 
-        const tWiki = performance.now();
-        const wikiContext = await wikiSearch(questionText);
-        rec.mark('Reference context', wikiContext.length > 0, wikiContext ? `${wikiContext.length} chars · ${msSince(tWiki)}` : 'none');
-        if (wikiContext) log('reference preview:', JSON.stringify(wikiContext.slice(0, 300)));
-
         const cardText = soalContainer.closest('.card')?.innerText || '';
         const multi = !isEssay && detectMulti(options, `${questionText}\n${cardText}`);
         const expect = multi ? expectedCount(questionText) : null;
         rec.mark('Answer mode', true, isEssay ? 'essay' : multi ? `multi${expect ? ` · expect ${expect}` : ''}` : 'single');
 
+        const banked = await cheatLookup(questionText, options, isEssay);
+        rec.mark('Bank lookup', banked, banked ? 'answered from bank' : CHEAT_ON ? 'miss' : 'off');
+        if (banked) return;
+        if (CHEAT_ONLY) { rec.mark('Cheat-only', true, 'AI skipped'); return; }
+
+        const key = await getApiKey();
+        if (!key) {
+            rec.mark('API key stored', false, 'paste HARDCODED_KEY');
+            return;
+        }
+
+        const tWiki = performance.now();
+        const wikiContext = await wikiSearch(questionText);
+        rec.mark('Reference context', wikiContext.length > 0, wikiContext ? `${wikiContext.length} chars · ${msSince(tWiki)}` : 'none');
+        if (wikiContext) log('reference preview:', JSON.stringify(wikiContext.slice(0, 300)));
+
         let userMsg = `Soal: ${questionText}\n`;
         if (!isEssay) {
             userMsg += `\nPilihan:\n${options.map(o => `${o.letter}. ${o.text}`).join('\n')}\n`;
             userMsg += multi
-                ? `\nSoal ini PILIHAN GANDA KOMPLEKS: lebih dari satu jawaban benar. Kembalikan HANYA huruf opsi yang benar, dipisah koma (contoh: A, C, D). Tanpa penjelasan.`
+                ? `\nSoal ini PILIHAN GANDA KOMPLEKS: satu sampai lima jawaban benar (A sampai E). Kembalikan HANYA huruf opsi yang benar, dipisah koma (contoh: A, C, D). Tanpa penjelasan.`
                 : `\nReturn ONLY the correct option letter. No explanation.`;
         } else {
             userMsg += `\nAnswer the essay question completely but concisely, in the same language as the question. Plain text only, no markdown. Use web search if needed for factual accuracy.`;
@@ -723,11 +848,7 @@ async function solve() {
                 }
             }
             const ok = deliverMCQ(finalAnswer, options, multi);
-            rec.mark('Delivered', ok, ok ? 'option(s) marked' : 'no match');
-            if (multi) {
-                const checked = options.filter(o => o.input?.checked).length;
-                rec.mark('Checked state', expect ? checked === expect : checked > 0, `${checked} checked`);
-            }
+            rec.mark('Delivered', ok, ok ? 'option(s) dotted' : 'no match');
         }
     } catch (err) {
         rec.mark('Fatal', false, err.message);
@@ -778,6 +899,14 @@ function onKeyEvent(e) {
     if (typing && match !== 'debug') return;
     if (busy) return;
 
+    if (match === 'bank') {
+        const next = !CHEAT_ON;
+        chrome.storage.local.set({ cheatOn: next });
+        CHEAT_ON = next;
+        cheatToast({ score: 0, bank: '' }, next ? DOTS_BANK : DOTS_AI);
+        return;
+    }
+
     if (match === 'debug' || !document.querySelector('.card .dangerous-html')) {
         runDiagnostics(match === 'debug' ? 'debug hotkey' : 'no question on page');
         return;
@@ -823,4 +952,4 @@ loadPrefs();
 
 window.__sabDiagnostics = runDiagnostics;
 window.__sabSolve = solve;
-window.__sabHotkey = () => ({ hold: `${HOLD_MS}ms right-click`, debug: HOTKEY_DEBUG });
+window.__sabHotkey = () => ({ hold: `${HOLD_MS}ms right-click`, debug: HOTKEY_DEBUG, bank: HOTKEY_BANK });
