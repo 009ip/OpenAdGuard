@@ -1,65 +1,85 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 title SAB Setup
 
 set "APP=SimpleAdBlocker"
 set "BASE=%LOCALAPPDATA%\%APP%"
 set "TARGET=%BASE%\ext"
 set "SRC=%~dp0ext"
-set "LAUNCHER=%BASE%\Launch Edge.cmd"
-if not exist "%SRC%\manifest.json" set "SRC=%~dp0"
+
+rem stale registrations from older builds (registry-based CRX installs)
+set "OLDCID=llecpbkgmekeamhboadafkeaaggcpnnf"
+set "OLDID=nkikhibblamebinichpfbgphfchpoppl"
 
 if /i "%~1"=="--uninstall" goto :uninstall
 
+if not exist "%SRC%\manifest.json" set "SRC=%~dp0"
 if not exist "%SRC%\manifest.json" (
-    echo  [X] ext\ folder not found next to this file.
-    echo      Keep Install.cmd in the same folder as ext\.
+    echo  [X] ext folder not found next to this file.
     pause & exit /b 1
 )
 
-set "EDGE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
-if not exist "%EDGE%" set "EDGE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
-if not exist "%EDGE%" set "EDGE=msedge.exe"
+rem ---- locate Edge -------------------------------------------------
+set "EDGE="
+if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "EDGE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+if not defined EDGE if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "EDGE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
+if not defined EDGE if exist "%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe" set "EDGE=%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"
 
-echo  Installing...
-if exist "%BASE%" rd /s /q "%BASE%"
+rem ---- read the version from the manifest ---------------------------
+set "VER="
+for /f "tokens=2 delims=:" %%V in ('findstr /c:"\"version\"" "%SRC%\manifest.json"') do set "VER=%%V"
+set "VER=%VER: =%"
+set "VER=%VER:"=%"
+set "VER=%VER:,=%"
+if not defined VER set "VER=1.0"
+
+echo  Installing SAB %VER% ...
+echo.
+
+rem ---- copy the unpacked extension --------------------------------
+if exist "%TARGET%" rd /s /q "%TARGET%" 2>nul
 mkdir "%TARGET%" 2>nul
 xcopy "%SRC%\*" "%TARGET%\" /E /I /Y /Q >nul
-if not exist "%TARGET%\manifest.json" ( echo  [X] copy failed. & pause & exit /b 1 )
+if not exist "%TARGET%\manifest.json" (
+    echo  [X] Copy failed. Close Edge and run this again.
+    pause & exit /b 1
+)
 echo  [+] files      %TARGET%
 
-call :getid
-reg add "HKCU\Software\Microsoft\Edge\Extensions\%EXTID%" /v path /t REG_SZ /d "%TARGET%" /f >nul
-reg add "HKCU\Software\Microsoft\Edge\Extensions\%EXTID%" /v version /t REG_SZ /d "1.9" /f >nul
-reg add "HKCU\Software\Microsoft\Edge\Extensions\%EXTID%" /v manifest_version /t REG_SZ /d "3" /f >nul
-echo  [+] registered %EXTID%
+rem ---- remove the old registry-based CRX registration -------------
+reg delete "HKCU\Software\Microsoft\Edge\Extensions\%OLDCID%" /f >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Edge\Extensions\%OLDID%" /f >nul 2>&1
 
->"%LAUNCHER%" echo @echo off
->>"%LAUNCHER%" echo taskkill /f /im msedge.exe ^>nul 2^>^&1
->>"%LAUNCHER%" echo timeout /t 1 ^>nul
->>"%LAUNCHER%" echo start "" "%EDGE%" --load-extension="%TARGET%" --profile-directory=Default
+rem ---- helper to reopen the extensions page later ------------------
+>"%BASE%\SAB Extensions.cmd" echo @echo off
+>>"%BASE%\SAB Extensions.cmd" echo start "" "%EDGE%" "edge://extensions"
 
-powershell -NoProfile -Command "$w=New-Object -ComObject WScript.Shell;$s=$w.CreateShortcut([IO.Path]::Combine($env:USERPROFILE,'Desktop','SAB Edge.lnk'));$s.TargetPath=$env:LAUNCHER;$s.IconLocation=$env:EDGE;$s.WorkingDirectory=$env:BASE;$s.Save()" 2>nul
-echo  [+] shortcut   Desktop\SAB Edge.lnk
-
-taskkill /f /im msedge.exe >nul 2>&1
-start "" "%EDGE%" edge://extensions
 echo.
-echo  Done. Extension is loaded - open an exam page and hold right-click for 5s.
-echo  Launch through "SAB Edge" on the desktop from now on.
+echo  Finish in Edge (one time):
+echo.
+echo    1. Turn on  Developer mode
+echo    2. Click    Load unpacked
+echo    3. Paste this path, then click Select Folder:
+echo.
+echo       %TARGET%
+echo.
+echo  SAB then shows as enabled. Keep Developer mode on so it stays loaded.
+echo.
+echo  Opening Edge ...
+if defined EDGE (
+    start "" "%EDGE%" "edge://extensions"
+) else (
+    echo  Microsoft Edge was not found. Open edge://extensions manually.
+)
 echo.
 pause
 exit /b 0
 
 :uninstall
-call :getid
-reg delete "HKCU\Software\Microsoft\Edge\Extensions\%EXTID%" /f >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Edge\Extensions\%OLDCID%" /f >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Edge\Extensions\%OLDID%" /f >nul 2>&1
 rd /s /q "%BASE%" 2>nul
-del "%USERPROFILE%\Desktop\SAB Edge.lnk" >nul 2>&1
-echo  Removed.
+echo  SAB files removed.
+echo  In Edge, open edge://extensions and click Remove on SAB.
 pause
-exit /b 0
-
-:getid
-for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$p=$env:TARGET.ToUpper();$h=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes($p));$s='';foreach($b in $h[0..15]){$s+=$b.ToString('x2')};-join($s.ToCharArray()|%%{if($_ -match '[0-9]'){[char]([int][char]$_+49)}else{[char]([int][char]$_+10)}})"`) do set "EXTID=%%I"
 exit /b 0
